@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -37,25 +38,43 @@ FILES = {
                    f"{HF}/Kim2091/UltraSharp/resolve/main/4x-UltraSharp.pth", "67 MB"),
 }
 PROFILES = {
-    "local": ["sdxl", "wan5b_gguf", "umt5_gguf", "wan_vae", "esrgan"],
+    "local": ["sdxl", "esrgan", "wan5b_gguf", "umt5_gguf", "wan_vae"],
+    "images": ["sdxl", "esrgan"],                       # ~7 GB: images, remix, repaint, upscale
+    "video": ["wan5b_gguf", "umt5_gguf", "wan_vae"],     # ~8.5 GB: add when you have time
     "cloud": ["flux", "sdxl", "wan5b", "umt5", "wan_vae", "ultrasharp"],
 }
 
 
-def fetch(url: str, dest: Path) -> None:
+def fetch(url: str, dest: Path, tries: int = 30) -> None:
+    """Resumable download: keeps the .part file and continues after a dropped connection."""
     tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "kubro-studio"})
-    with urllib.request.urlopen(req) as r, tmp.open("wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
-        done = 0
-        while chunk := r.read(1 << 20):
-            f.write(chunk)
-            done += len(chunk)
-            if total:
-                pct = done * 100 // total
-                print(f"\r    {done / 2**30:5.2f} / {total / 2**30:.2f} GB  {pct:3d}%", end="", flush=True)
-    print()
-    tmp.replace(dest)
+    for attempt in range(1, tries + 1):
+        have = tmp.stat().st_size if tmp.exists() else 0
+        headers = {"User-Agent": "kubro-studio"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
+                if have and r.status != 206:  # server ignored the range: start over
+                    have = 0
+                total = have + int(r.headers.get("Content-Length") or 0)
+                with tmp.open("ab" if have else "wb") as f:
+                    done = have
+                    last = time.time()
+                    while chunk := r.read(1 << 20):
+                        f.write(chunk)
+                        done += len(chunk)
+                        if total and time.time() - last > 5:
+                            last = time.time()
+                            print(f"    {done / 2**30:5.2f} / {total / 2**30:.2f} GB  {done * 100 // total:3d}%", flush=True)
+            if total and tmp.stat().st_size < total:
+                raise IOError("connection closed early")
+            tmp.replace(dest)
+            return
+        except Exception as e:
+            print(f"    attempt {attempt} interrupted ({e}); resuming in 10s", flush=True)
+            time.sleep(10)
+    raise IOError(f"gave up after {tries} attempts")
 
 
 def main() -> None:
@@ -73,15 +92,15 @@ def main() -> None:
         dest = models / sub / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists() and dest.stat().st_size > 1_000_000:
-            print(f"  ✓ {name} already there")
+            print(f"  [ok] {name} already there")
             continue
         free = shutil.disk_usage(dest.parent).free / 2**30
-        print(f"  ↓ {name} ({size}, {free:.0f} GB free on disk)")
+        print(f"  [get] {name} ({size}, {free:.0f} GB free on disk)", flush=True)
         try:
             fetch(url, dest)
         except Exception as e:  # keep going so one failure doesn't block the rest
             print(f"    Couldn't download {name}: {e}. Run this again later to retry.")
-    print("Done.")
+    print("Done.", flush=True)
 
 
 if __name__ == "__main__":
